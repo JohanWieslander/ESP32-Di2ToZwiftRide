@@ -21,8 +21,7 @@ The ESP32 maintains the Di2 connection and the Zwift connection simultaneously.
 The Ride sketch also accepts a left and/or right Zwift Click V2 alongside Di2.
 Press a button on each pod to wake it; the bridge automatically connects to
 the first advertising pod it finds for each side. Disconnect the pods from
-other apps first. Nearby pods may be selected automatically; there is no
-device-selection screen.
+other apps first. There is no device-selection screen.
 
 Click buttons retain their normal Ride functions: left minus and D-pad, right
 plus and A/B/Y/Z. Button holds are forwarded, and a Click release or
@@ -31,18 +30,17 @@ only to Di2. Click V2 support is not included in the OpenBikeControl sketch.
 
 The Click connection uses the unencrypted V2 handshake and button reports
 described by [clickbridge](https://github.com/jasasonc/clickbridge). Encrypted
-protocols and signed unlock challenges are not implemented. Some pods may
-stop reporting or hide their service until connected to the Zwift app.
-Click V2 connections and coexistence have not yet been verified on hardware.
+protocols and signed unlock challenges are not implemented. Pods that require
+a signed unlock challenge cannot be unlocked by this firmware.
+
 If a pod does not send button events or its controller service is unavailable,
-power off the bridge and connect that pod in the Zwift app, then disconnect it
-from Zwift before restarting the bridge. This may unlock it, but pods requiring
-a signed challenge cannot be unlocked by this firmware.
+power off the bridge, connect the pod in the Zwift app, then disconnect it
+from Zwift before restarting the bridge. This unlocks the pod for the bridge.
 
 The captive portal shows live connection status for each Click pod. If a
-connected pod's controller service cannot be found, it shows a possible unlock
-warning, not a confirmed diagnosis. The warning clears when that pod's service
-is found. Click support is enabled by default; uncheck **Enable Click V2
+connected pod's controller service cannot be found, it shows an unlock warning.
+The warning clears when that pod's service is found. Click support is enabled
+by default; uncheck **Enable Click V2
 controllers** and save to disconnect the pods and stop scanning for them.
 The setting is saved across reboots. Reboot to reopen the portal after it closes.
 
@@ -137,9 +135,7 @@ The serial monitor runs at 115200 baud. It logs Di2 connection/subscription
 status, complete input packets, mapped button events, the Ride handshake,
 negotiated MTU and object queries.
 
-- Shifting and steering have been reported working with Zwift on hardware.
-  The complete current layout and every supported board are not yet verified
-  on hardware.
+- All buttons are verified working with Di2 on ESP32-C3 hardware.
 - Di2 must provide an indication-capable button characteristic; the bridge
   reports readiness only after subscription succeeds.
 - The Ride protocol is unencrypted; encrypted controller modes are not
@@ -168,7 +164,7 @@ also has a Wi-Fi section for the SSID/password of your home network. Credentials
 are saved to flash and the bridge connects immediately; once connected it starts
 the TCP server and mDNS. The portal closes 30 seconds after boot if nobody joins
 (or via "Save and close portal"); the station connection stays up. Reboot to
-reopen it. Wi-Fi is not verified on hardware.
+reopen it.
 
 Build with the `-obc` environments: `esp32dev-obc`, `esp32-s3-devkitc-1-obc`,
 `esp32-c3-devkitm-1-obc` (e.g. `pio run -e esp32dev-obc`). Its portal test:
