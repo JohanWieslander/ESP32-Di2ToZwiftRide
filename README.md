@@ -16,6 +16,36 @@ connects, establishes a secure/bonded connection and subscribes to D-Fly
 indications. In Zwift, pair **Zwift Ride** under **Controls**.
 The ESP32 maintains the Di2 connection and the Zwift connection simultaneously.
 
+### Optional Zwift Click V2
+
+The Ride sketch also accepts a left and/or right Zwift Click V2 alongside Di2.
+Press a button on each pod to wake it; the bridge automatically connects to
+the first advertising pod it finds for each side. Disconnect the pods from
+other apps first. Nearby pods may be selected automatically; there is no
+device-selection screen.
+
+Click buttons retain their normal Ride functions: left minus and D-pad, right
+plus and A/B/Y/Z. Button holds are forwarded, and a Click release or
+disconnection does not release a button held by Di2. The portal mappings apply
+only to Di2. Click V2 support is not included in the OpenBikeControl sketch.
+
+The Click connection uses the unencrypted V2 handshake and button reports
+described by [clickbridge](https://github.com/jasasonc/clickbridge). Encrypted
+protocols and signed unlock challenges are not implemented. Some pods may
+stop reporting or hide their service until connected to the Zwift app.
+Click V2 connections and coexistence have not yet been verified on hardware.
+If a pod does not send button events or its controller service is unavailable,
+power off the bridge and connect that pod in the Zwift app, then disconnect it
+from Zwift before restarting the bridge. This may unlock it, but pods requiring
+a signed challenge cannot be unlocked by this firmware.
+
+The captive portal shows live connection status for each Click pod. If a
+connected pod's controller service cannot be found, it shows a possible unlock
+warning, not a confirmed diagnosis. The warning clears when that pod's service
+is found. Click support is enabled by default; uncheck **Enable Click V2
+controllers** and save to disconnect the pods and stop scanning for them.
+The setting is saved across reboots. Reboot to reopen the portal after it closes.
+
 ## Button layout
 
 | D-Fly channel | Single press | Long press | Double press |
@@ -98,7 +128,8 @@ defaults, invalid input, storage failures, timeout boundaries and clock wraparou
 staying open after a connection, and nonblocking save-and-close. They do not
 replace on-device checks of captive-portal detection or Wi-Fi/BLE coexistence.
 The existing `tests/di2_channel_changes_test.cpp` and
-`tests/zwift_ride_protocol_test.cpp` can also be compiled and run directly.
+`tests/zwift_ride_protocol_test.cpp` and `tests/click_v2_protocol_test.cpp`
+can also be compiled and run directly.
 
 ## Diagnostics and limitations
 

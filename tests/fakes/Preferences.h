@@ -12,6 +12,7 @@ class Preferences {
   std::map<std::string, uint8_t> values;
   bool failOpen = false;
   bool failWrite = false;
+  std::string failWriteKey;
   bool failClear = false;
   unsigned writes = 0;
 
@@ -26,7 +27,7 @@ class Preferences {
   }
   size_t putString(const char* name, const String& value) {
     ++writes;
-    if (failWrite) return 0;
+    if (failWrite || failWriteKey == name) return 0;
     strings[ns + "/" + name] = value;
     return value.length();
   }
@@ -37,7 +38,7 @@ class Preferences {
   }
   size_t putUChar(const char* name, uint8_t value) {
     ++writes;
-    if (failWrite) return 0;
+    if (failWrite || failWriteKey == name) return 0;
     values[name] = value;
     return 1;
   }

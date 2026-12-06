@@ -7,8 +7,13 @@
 #include <deque>
 #include "Di2ChannelChanges.h"
 #include "ZwiftRideProtocol.h"
+#include "ClickV2Protocol.h"
 #include "ButtonConfig.h"
 #include "ConfigPortal.h"
+
+#if CONFIG_BT_NIMBLE_MAX_CONNECTIONS < 4
+#error "Di2, two Click V2 pods and Zwift require at least four NimBLE connections"
+#endif
 
 static const uint32_t MOMENTARY_PRESS_MS = 80;
 
@@ -40,6 +45,10 @@ static NimBLERemoteCharacteristic* bleButton = nullptr;
 static QueueHandle_t bleEventQueue = nullptr;
 static portMUX_TYPE discoveredDeviceMux = portMUX_INITIALIZER_UNLOCKED;
 static NimBLEAdvertisedDevice* discoveredDevice = nullptr;
+static uint8_t discoveredKind = 0;
+static uint8_t scanTargets = 7;
+static uint32_t scanRetryAt = 0;
+static bool scanRetryPending = false;
 static bool di2Connected = false;
 static Di2ChannelChanges di2ChannelChanges;
 static PressType lastPress[4] = { PRESS_NONE, PRESS_NONE, PRESS_NONE, PRESS_NONE };
@@ -72,6 +81,7 @@ static uint32_t zwiftSyncStartedAt = 0;
 static uint32_t zwiftDownPressedAt = 0;
 static bool zwiftDownReleasePending = false;
 static ZwiftRide::Buttons zwiftButtons;
+static uint32_t clickPressed[2] = {0, 0};
 static std::deque<ZwiftRide::Bytes> zwiftReplies;
 
 enum RideEventType : uint8_t { RIDE_CONNECT, RIDE_DISCONNECT, RIDE_WRITE, RIDE_SYNC_DONE };
@@ -102,7 +112,8 @@ static void queueRideEvent(const RideEvent& event) {
 static void sendZwiftInput() {
   if (!zwiftConnected || !zwiftHandshake || zwiftAsync->getSubscribedCount() == 0) return;
   ZwiftRide::Bytes msg = ZwiftRide::inputReport(
-      zwiftButtons.released(), zwiftButtons.leftSteering(), zwiftButtons.rightSteering());
+      ClickV2::combinedReleased(zwiftButtons.released(), clickPressed[0], clickPressed[1]),
+      zwiftButtons.leftSteering(), zwiftButtons.rightSteering());
   zwiftAsync->setValue(msg.data(), msg.size());
   zwiftAsync->notify();
   lastZwiftInput = millis();
@@ -452,6 +463,285 @@ static void handleDi2Data(const uint8_t* data, size_t len) {
   }
 }
 
+struct ClickEvent {
+  uint8_t side;
+  uint8_t length;
+  uint32_t generation;
+  uint8_t data[64];
+};
+
+struct ClickConnection {
+  NimBLEClient* client = nullptr;
+  NimBLERemoteCharacteristic* rx = nullptr;
+  bool ready = false;
+  bool startPending = false;
+  bool sawStatus = false;
+  bool sawChallenge = false;
+  bool possibleUnlock = false;
+  bool retryPending = false;
+  bool disableRetryPending = false;
+  bool disconnectRequired = false;
+  uint32_t deadline = 0;
+  uint32_t retryAt = 0;
+  uint32_t disableRetryAt = 0;
+};
+
+static ClickConnection clicks[2];
+static bool clickSupportApplied = true;
+static QueueHandle_t clickEventQueue = nullptr;
+static portMUX_TYPE clickEventMux = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t clickDisconnected = 0;
+static uint8_t clickOverflow = 0;
+static uint32_t clickGeneration[2] = {0, 0};
+
+class ClickClientCB : public NimBLEClientCallbacks {
+ public:
+  explicit ClickClientCB(uint8_t side) : side_(side) {}
+  void onConnect(NimBLEClient*) override {
+    portENTER_CRITICAL(&clickEventMux);
+    ++clickGeneration[side_];
+    clickDisconnected &= ~(1U << side_);
+    clickOverflow &= ~(1U << side_);
+    portEXIT_CRITICAL(&clickEventMux);
+  }
+  void onDisconnect(NimBLEClient*) override {
+    portENTER_CRITICAL(&clickEventMux);
+    clickDisconnected |= 1U << side_;
+    portEXIT_CRITICAL(&clickEventMux);
+  }
+ private:
+  uint8_t side_;
+};
+
+static ClickClientCB clickCallbacks[] = {ClickClientCB(0), ClickClientCB(1)};
+
+static void clickNotify(uint8_t side, const uint8_t* data, size_t length) {
+  ClickEvent event{};
+  event.side = side;
+  portENTER_CRITICAL(&clickEventMux);
+  event.generation = clickGeneration[side];
+  portEXIT_CRITICAL(&clickEventMux);
+  if (length <= sizeof(event.data) && data != nullptr) {
+    event.length = length;
+    memcpy(event.data, data, length);
+    if (xQueueSend(clickEventQueue, &event, 0) == pdPASS) return;
+  }
+  portENTER_CRITICAL(&clickEventMux);
+  clickOverflow |= 1U << side;
+  portEXIT_CRITICAL(&clickEventMux);
+}
+
+static bool connectToClick(NimBLEAdvertisedDevice* device, uint8_t side) {
+  ClickConnection& click = clicks[side];
+  click.ready = click.startPending = click.sawStatus = click.sawChallenge = false;
+  click.rx = nullptr;
+  if (clickPressed[side]) {
+    clickPressed[side] = 0;
+    sendZwiftInput();
+  }
+  if (click.client == nullptr) {
+    click.client = NimBLEDevice::createClient();
+    if (click.client == nullptr) {
+      Serial.println("[Click] could not create BLE client");
+      click.retryAt = millis() + 2000;
+      click.retryPending = true;
+      return false;
+    }
+    click.client->setClientCallbacks(&clickCallbacks[side], false);
+    click.client->setConnectTimeout(5);
+  }
+  Serial.printf("[Click] connecting %s: %s\n", side == 0 ? "left" : "right",
+                device->getAddress().toString().c_str());
+  click.retryAt = millis() + 2000;
+  click.retryPending = true;
+  if (!click.client->connect(device)) {
+    int error = click.client->getLastError();
+    const char* detail = error == BLE_HS_HCI_ERR(BLE_ERR_CONN_ESTABLISHMENT)
+        ? "connection establishment failed"
+        : error == BLE_HS_ETIMEOUT ? "timeout" : "see NimBLE error codes";
+    Serial.printf("[Click] connection failed (NimBLE error %d: %s)\n", error, detail);
+    return false;
+  }
+  NimBLERemoteService* service = click.client->getService(ZWIFT_ADV_UUID);
+  if (service == nullptr) service = click.client->getService(ZWIFT_SERVICE_UUID);
+  if (service == nullptr) {
+    if (click.client->isConnected()) {
+      click.possibleUnlock = true;
+      Serial.println("[Click] controller service unavailable; it may need unlocking in Zwift");
+    } else {
+      Serial.println("[Click] disconnected while discovering controller service");
+    }
+    click.retryAt = millis() + 30000;
+    click.client->disconnect();
+    return false;
+  }
+  click.possibleUnlock = false;
+  NimBLERemoteCharacteristic* input = service->getCharacteristic(ZWIFT_ASYNC_UUID);
+  NimBLERemoteCharacteristic* reply = service->getCharacteristic(ZWIFT_SYNC_TX_UUID);
+  click.rx = service->getCharacteristic(ZWIFT_SYNC_RX_UUID);
+  auto notify = [side](NimBLERemoteCharacteristic*, uint8_t* data, size_t length, bool) {
+    clickNotify(side, data, length);
+  };
+  if (input == nullptr || reply == nullptr || click.rx == nullptr) {
+    Serial.printf("[Click] missing characteristics: input=%d reply=%d command=%d\n",
+                  input != nullptr, reply != nullptr, click.rx != nullptr);
+    click.client->disconnect();
+    return false;
+  }
+  if (!input->canNotify() || (!reply->canIndicate() && !reply->canNotify()) ||
+      !click.rx->canWriteNoResponse()) {
+    Serial.printf("[Click] unsupported properties: input notify=%d reply notify=%d indicate=%d command write-no-response=%d\n",
+                  input->canNotify(), reply->canNotify(), reply->canIndicate(),
+                  click.rx->canWriteNoResponse());
+    click.client->disconnect();
+    return false;
+  }
+  if (!input->subscribe(true, notify)) {
+    Serial.println("[Click] input notification subscription failed");
+    click.client->disconnect();
+    return false;
+  }
+  if (!reply->subscribe(!reply->canIndicate(), notify)) {
+    Serial.println("[Click] reply subscription failed");
+    click.client->disconnect();
+    return false;
+  }
+  static const uint8_t handshake[] = {'R', 'i', 'd', 'e', 'O', 'n', 2, 3};
+  if (!click.rx->writeValue(handshake, sizeof(handshake), false)) {
+    Serial.println("[Click] handshake write failed");
+    click.client->disconnect();
+    return false;
+  }
+  click.ready = true;
+  click.startPending = true;
+  click.deadline = millis() + 300;
+  Serial.printf("[Click] %s subscribed; handshake sent\n", side == 0 ? "left" : "right");
+  return true;
+}
+
+static void serviceClicks() {
+  ClickEvent event{};
+  while (xQueueReceive(clickEventQueue, &event, 0) == pdPASS) {
+    ClickConnection& click = clicks[event.side];
+    portENTER_CRITICAL(&clickEventMux);
+    bool current = event.generation == clickGeneration[event.side];
+    portEXIT_CRITICAL(&clickEventMux);
+    if (!current || !click.ready || !click.client->isConnected()) continue;
+    ClickV2::FrameType type = ClickV2::frameType(event.data, event.length);
+    uint32_t pressed;
+    if (type == ClickV2::FrameType::Buttons &&
+        ClickV2::buttonState(event.data, event.length,
+                             static_cast<ClickV2::Side>(event.side), pressed)) {
+      if (clickPressed[event.side] != pressed) {
+        clickPressed[event.side] = pressed;
+        Serial.printf("[Click] %s buttons 0x%04lX\n",
+                      event.side == 0 ? "left" : "right", (unsigned long)pressed);
+        sendZwiftInput();
+      }
+    } else if (type == ClickV2::FrameType::Status && !click.sawStatus) {
+      click.sawStatus = true;
+      Serial.printf("[Click] %s status received\n", event.side == 0 ? "left" : "right");
+    } else if (type == ClickV2::FrameType::Challenge && !click.sawChallenge) {
+      click.sawChallenge = true;
+      Serial.printf("[Click] %s unlock challenge received; signed unlock not supported\n",
+                    event.side == 0 ? "left" : "right");
+    }
+  }
+  uint8_t disconnected, overflow;
+  portENTER_CRITICAL(&clickEventMux);
+  disconnected = clickDisconnected;
+  overflow = clickOverflow;
+  clickDisconnected = clickOverflow = 0;
+  portEXIT_CRITICAL(&clickEventMux);
+  for (uint8_t side = 0; side < 2; ++side) {
+    ClickConnection& click = clicks[side];
+    if (overflow & (1U << side)) {
+      Serial.printf("[Click] %s input queue overflow; disconnecting\n", side == 0 ? "left" : "right");
+      if (click.client && click.client->isConnected()) click.client->disconnect();
+      disconnected |= 1U << side;
+    }
+    if (disconnected & (1U << side)) {
+      click.ready = click.startPending = false;
+      click.rx = nullptr;
+      uint32_t now = millis();
+      if (!click.retryPending || static_cast<int32_t>(click.retryAt - now) < 2000) {
+        click.retryAt = now + 2000;
+        click.retryPending = true;
+      }
+      if (clickPressed[side]) {
+        clickPressed[side] = 0;
+        sendZwiftInput();
+      }
+      Serial.printf("[Click] %s disconnected\n", side == 0 ? "left" : "right");
+    }
+    if (!click.ready || !click.client->isConnected()) continue;
+    if (click.startPending && static_cast<int32_t>(millis() - click.deadline) >= 0) {
+      static const uint8_t start[] = {0xff, 0x04, 0x00};
+      if (!click.rx->writeValue(start, sizeof(start), false)) {
+        Serial.println("[Click] start write failed");
+        click.client->disconnect();
+        continue;
+      }
+      click.startPending = false;
+      Serial.printf("[Click] %s startup acknowledgement sent\n", side == 0 ? "left" : "right");
+    }
+  }
+}
+
+static ConfigPortal::ClickStatus clickPortalStatus(uint8_t side) {
+  const ClickConnection& click = clicks[side];
+  if (click.possibleUnlock) return ConfigPortal::ClickStatus::PossibleUnlock;
+  if (click.ready && click.client && click.client->isConnected())
+    return ConfigPortal::ClickStatus::Connected;
+  return ConfigPortal::ClickStatus::Disconnected;
+}
+
+static void serviceClickSupport() {
+  bool enabled = ConfigPortal::clickEnabled;
+  if (enabled != clickSupportApplied) {
+    clickSupportApplied = enabled;
+    Serial.printf("[Click] support %s\n", enabled ? "enabled" : "disabled");
+    if (!enabled) {
+      portENTER_CRITICAL(&discoveredDeviceMux);
+      scanTargets &= 1;
+      portEXIT_CRITICAL(&discoveredDeviceMux);
+    }
+    bool released = false;
+    for (uint8_t side = 0; side < 2; ++side) {
+      ClickConnection& click = clicks[side];
+      click.retryPending = false;
+      if (!enabled) {
+        click.disconnectRequired = true;
+        click.disableRetryPending = false;
+        click.ready = click.startPending = click.possibleUnlock = false;
+        click.rx = nullptr;
+        if (clickPressed[side]) {
+          clickPressed[side] = 0;
+          released = true;
+        }
+      }
+    }
+    if (released) sendZwiftInput();
+  }
+  for (uint8_t side = 0; side < 2; ++side) {
+    ClickConnection& click = clicks[side];
+    if (!click.client || !click.client->isConnected()) {
+      click.disconnectRequired = false;
+      click.disableRetryPending = false;
+      continue;
+    }
+    if (enabled && !click.disconnectRequired) continue;
+    if (click.disableRetryPending &&
+        static_cast<int32_t>(millis() - click.disableRetryAt) < 0) continue;
+    int result = click.client->disconnect();
+    if (result != 0 && result != BLE_HS_EALREADY && result != BLE_HS_ENOTCONN)
+      Serial.printf("[Click] %s disconnect failed (NimBLE error %d); retrying\n",
+                    side == 0 ? "left" : "right", result);
+    click.disableRetryPending = true;
+    click.disableRetryAt = millis() + 1000;
+  }
+}
+
 static void di2NotifyCB(NimBLERemoteCharacteristic*, uint8_t* data, size_t length, bool) {
   if (bleEventQueue == nullptr || data == nullptr) return;
 
@@ -490,9 +780,24 @@ static ClientCB clientCB;
 
 class ScanCB : public NimBLEAdvertisedDeviceCallbacks {
   void onResult(NimBLEAdvertisedDevice* device) override {
-    if (!device->isAdvertisingService(DI2_SERVICE_UUID)) return;
+    uint8_t kind = 0xff;
+    if (device->isAdvertisingService(DI2_SERVICE_UUID)) {
+      kind = 0;
+    } else {
+      std::string manufacturer = device->getManufacturerData();
+      ClickV2::Side side;
+      if (ClickV2::sideFromManufacturer(
+              reinterpret_cast<const uint8_t*>(manufacturer.data()), manufacturer.size(), side))
+        kind = 1 + side;
+    }
+    if (kind == 0xff) return;
+    portENTER_CRITICAL(&discoveredDeviceMux);
+    bool wanted = (scanTargets & (1U << kind)) && discoveredDevice == nullptr;
+    portEXIT_CRITICAL(&discoveredDeviceMux);
+    if (!wanted) return;
 
-    Serial.printf("[BLE] found Di2: %s\n", device->getAddress().toString().c_str());
+    Serial.printf("[BLE] found %s: %s\n", kind == 0 ? "Di2" : kind == 1 ? "Click left" : "Click right",
+                  device->getAddress().toString().c_str());
     NimBLEDevice::getScan()->stop();
     NimBLEAdvertisedDevice* copy = new (std::nothrow) NimBLEAdvertisedDevice(*device);
     if (copy == nullptr) {
@@ -504,6 +809,7 @@ class ScanCB : public NimBLEAdvertisedDeviceCallbacks {
     portENTER_CRITICAL(&discoveredDeviceMux);
     previous = discoveredDevice;
     discoveredDevice = copy;
+    discoveredKind = kind;
     portEXIT_CRITICAL(&discoveredDeviceMux);
     delete previous;
   }
@@ -511,10 +817,11 @@ class ScanCB : public NimBLEAdvertisedDeviceCallbacks {
 
 static ScanCB scanCB;
 
-static NimBLEAdvertisedDevice* takeDiscoveredDevice() {
+static NimBLEAdvertisedDevice* takeDiscoveredDevice(uint8_t& kind) {
   NimBLEAdvertisedDevice* device = nullptr;
   portENTER_CRITICAL(&discoveredDeviceMux);
   device = discoveredDevice;
+  kind = discoveredKind;
   discoveredDevice = nullptr;
   portEXIT_CRITICAL(&discoveredDeviceMux);
   return device;
@@ -601,7 +908,8 @@ void setup() {
   Serial.println("\nDi2 -> Zwift Ride bridge starting");
 
   bleEventQueue = xQueueCreate(16, sizeof(BleEvent));
-  if (bleEventQueue == nullptr) {
+  clickEventQueue = xQueueCreate(32, sizeof(ClickEvent));
+  if (bleEventQueue == nullptr || clickEventQueue == nullptr) {
     Serial.println("[BLE] could not create event queue; restarting");
     delay(1000);
     ESP.restart();
@@ -614,31 +922,68 @@ void setup() {
   NimBLEDevice::setSecurityAuth(true, false, false);
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
   NimBLEScan* scan = NimBLEDevice::getScan();
-  scan->setAdvertisedDeviceCallbacks(&scanCB, false);
+  scan->setAdvertisedDeviceCallbacks(&scanCB, true);
   scan->setActiveScan(true);
+  scan->setMaxResults(0);
   scan->setInterval(45);
   scan->setWindow(30);
-  ConfigPortal::begin(CHANNEL_MAP);
+  ConfigPortal::begin(CHANNEL_MAP, clickPortalStatus);
+  clickSupportApplied = ConfigPortal::clickEnabled;
+  scanTargets = clickSupportApplied ? 7 : 1;
   startZwiftRide();
-  scan->start(0, nullptr, false);
-  Serial.println("[BLE] scanning for Di2...");
+  if (!scan->start(5, nullptr, false)) {
+    Serial.println("[BLE] scan start failed");
+    scanRetryAt = millis() + 1000;
+    scanRetryPending = true;
+  }
+  Serial.printf("[BLE] scanning for Di2%s\n",
+                ConfigPortal::clickEnabled ? " and Click V2; press a Click button to wake it" : "");
 }
 
 void loop() {
   ConfigPortal::handle();
+  serviceClickSupport();
   serviceZwiftRide();
   processBleEvents();
+  serviceClicks();
   servicePendingReleases();
 
-  NimBLEAdvertisedDevice* device = takeDiscoveredDevice();
+  uint8_t targets = di2Connected ? 0 : 1;
+  for (uint8_t side = 0; side < 2; ++side) {
+    if (clicks[side].retryPending &&
+        static_cast<int32_t>(millis() - clicks[side].retryAt) >= 0)
+      clicks[side].retryPending = false;
+    if (ConfigPortal::clickEnabled &&
+        (!clicks[side].client || !clicks[side].client->isConnected()) &&
+        !clicks[side].retryPending)
+      targets |= 1U << (side + 1);
+  }
+  portENTER_CRITICAL(&discoveredDeviceMux);
+  scanTargets = targets;
+  portEXIT_CRITICAL(&discoveredDeviceMux);
+
+  uint8_t kind;
+  NimBLEAdvertisedDevice* device = takeDiscoveredDevice(kind);
   if (device != nullptr) {
-    if (!di2Connected) connectToDi2(device);
+    if ((targets & (1U << kind)) != 0) {
+      if (kind == 0) connectToDi2(device);
+      else connectToClick(device, kind - 1);
+    }
     delete device;
   }
 
   NimBLEScan* scan = NimBLEDevice::getScan();
-  if (!di2Connected && !hasDiscoveredDevice() && !scan->isScanning()) {
-    scan->start(0, nullptr, false);
+  if (scanRetryPending && static_cast<int32_t>(millis() - scanRetryAt) >= 0)
+    scanRetryPending = false;
+  if (!targets && scan->isScanning()) {
+    scan->stop();
+  } else if (targets && !hasDiscoveredDevice() && !scan->isScanning() &&
+             !scanRetryPending) {
+    if (!scan->start(5, nullptr, false)) {
+      Serial.println("[BLE] scan start failed");
+      scanRetryAt = millis() + 1000;
+      scanRetryPending = true;
+    }
   }
 
   delay(1);
