@@ -11,13 +11,19 @@ namespace ConfigPortal {
 
 static const char* AP_SSID = "Di2-Zwift-Bridge";
 static const char* PREF_NS = "chmap";
+static const char* CLICK_ENABLED_KEY = "click_enabled";
 static const char* PRESS_KEYS[3] = { "s", "l", "d" };
 static const char* PRESS_NAMES[3] = { "Single press", "Long press", "Double press" };
+
+enum class ClickStatus : uint8_t { Disconnected, Connected, PossibleUnlock };
+using ClickStatusProvider = ClickStatus (*)(uint8_t side);
 
 static WebServer server(80);
 static DNSServer dns;
 static Preferences prefs;
 static ChannelMap* liveMap = nullptr;
+static ClickStatusProvider clickStatusProvider = nullptr;
+static bool clickEnabled = true;
 static const uint32_t IDLE_TIMEOUT_MS = 30000;
 static uint32_t startedAt = 0;
 static bool active = false;
@@ -31,6 +37,23 @@ static uint8_t* slot(ChannelMap& m, int press) {
 
 static String key(int ch, int press) { return String("c") + ch + PRESS_KEYS[press]; }
 
+static const char* clickStatusText(uint8_t side) {
+  if (!clickEnabled) return "Disabled";
+  ClickStatus status = clickStatusProvider ? clickStatusProvider(side) : ClickStatus::Disconnected;
+  switch (status) {
+    case ClickStatus::Connected: return "Connected";
+    case ClickStatus::PossibleUnlock: return "Controller service unavailable; may need unlocking in Zwift";
+    default: return "Not connected; press a button to wake";
+  }
+}
+
+static void handleClickStatus() {
+  String body = String("{\"left\":\"") + clickStatusText(0) +
+                "\",\"right\":\"" + clickStatusText(1) + "\"}";
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", body);
+}
+
 static void load() {
   if (!prefs.begin(PREF_NS, true)) {
     Serial.println("[Portal] no saved mapping available; using defaults");
@@ -41,6 +64,9 @@ static void load() {
       uint8_t v = prefs.getUChar(key(ch, p).c_str(), *slot(liveMap[ch], p));
       if (isValidButton(v)) *slot(liveMap[ch], p) = v;
     }
+  uint8_t enabled = prefs.getUChar(CLICK_ENABLED_KEY, 1);
+  if (enabled <= 1) clickEnabled = enabled == 1;
+  else Serial.println("[Portal] invalid Click setting; using default");
   prefs.end();
 }
 
@@ -56,7 +82,29 @@ static void sendPage(const String& notice) {
                ".ok{background:#1d5c2e;padding:8px;border-radius:6px}</style></head><body>"
                "<h2>Di2 &rarr; Zwift Ride</h2>");
   if (notice.length()) h += "<p class=ok>" + notice + "</p>";
-  h += F("<form method=post action=/save>");
+  h += F("<form method=post action=/save><fieldset><legend>Click V2</legend>"
+         "<label><input type=checkbox name=click_enabled value=1");
+  if (clickEnabled) h += F(" checked");
+  h += F("> Enable Click V2 controllers</label>"
+         "<div aria-live=polite><p>Left: <span id=click-left>");
+  h += clickStatusText(0);
+  h += F("</span></p><p>Right: <span id=click-right>");
+  h += clickStatusText(1);
+  h += F("</span></p><p id=click-status-error></p></div>"
+         "<p>If unlocking may be needed, turn off the bridge, connect the pod to Zwift, "
+         "then disconnect it from Zwift before restarting the bridge.</p></fieldset>"
+         "<script>"
+         "async function updateClickStatus(){try{"
+         "const r=await fetch('/click-status',{cache:'no-store'});if(!r.ok)throw Error();"
+         "const s=await r.json();"
+         "document.getElementById('click-left').textContent=s.left;"
+         "document.getElementById('click-right').textContent=s.right;"
+         "document.getElementById('click-status-error').textContent='';"
+         "}catch(e){document.getElementById('click-status-error').textContent="
+         "'Status unavailable; reconnect to the portal.';}"
+         "finally{setTimeout(updateClickStatus,2000);}}"
+         "setTimeout(updateClickStatus,2000);"
+         "</script>");
   for (int ch = 0; ch < 4; ch++) {
     h += "<fieldset><legend>CH" + String(ch + 1) + "</legend>";
     for (int p = 0; p < 3; p++) {
@@ -84,6 +132,9 @@ static bool formError(int status, const char* message) {
 
 static bool applyForm() {
   ChannelMap candidate[4];
+  if (server.hasArg(CLICK_ENABLED_KEY) && server.arg(CLICK_ENABLED_KEY) != "1")
+    return formError(400, "Invalid Click setting.");
+  bool candidateClickEnabled = server.hasArg(CLICK_ENABLED_KEY);
   for (int ch = 0; ch < 4; ch++)
     for (int p = 0; p < 3; p++) {
       String name = key(ch, p);
@@ -107,8 +158,13 @@ static bool applyForm() {
         return formError(500, "Could not save all settings. Retry saving before rebooting.");
       }
     }
+  if (prefs.putUChar(CLICK_ENABLED_KEY, candidateClickEnabled ? 1 : 0) != 1) {
+    prefs.end();
+    return formError(500, "Could not save Click setting. Retry saving before rebooting.");
+  }
   prefs.end();
   for (int ch = 0; ch < 4; ch++) liveMap[ch] = candidate[ch];
+  clickEnabled = candidateClickEnabled;
   return true;
 }
 
@@ -139,6 +195,7 @@ static void handleReset() {
     return;
   }
   for (int ch = 0; ch < 4; ch++) liveMap[ch] = DEFAULT_CHANNEL_MAP[ch];
+  clickEnabled = true;
   sendPage("Defaults restored.");
 }
 
@@ -148,8 +205,10 @@ static void handleRedirect() {
   server.send(302, "text/plain", "");
 }
 
-static void begin(ChannelMap* map) {
+static void begin(ChannelMap* map, ClickStatusProvider statusProvider = nullptr) {
   liveMap = map;
+  clickStatusProvider = statusProvider;
+  clickEnabled = true;
   for (int ch = 0; ch < 4; ch++) liveMap[ch] = DEFAULT_CHANNEL_MAP[ch];
   load();
   startedAt = millis();
@@ -160,6 +219,7 @@ static void begin(ChannelMap* map) {
   WiFi.softAP(AP_SSID);  // no password
   dns.start(53, "*", WiFi.softAPIP());
   server.on("/", HTTP_GET, []() { sendPage(""); });
+  server.on("/click-status", HTTP_GET, handleClickStatus);
   server.on("/save", HTTP_POST, handleSave);
   server.on("/saveclose", HTTP_POST, handleSaveClose);
   server.on("/reset", HTTP_POST, handleReset);

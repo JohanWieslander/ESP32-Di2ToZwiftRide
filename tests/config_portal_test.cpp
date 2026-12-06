@@ -6,23 +6,94 @@
 using namespace ConfigPortal;
 
 static ChannelMap mapping[4];
+static ClickStatus clickStatuses[2] = { ClickStatus::Disconnected, ClickStatus::Disconnected };
 
-static void boot(uint32_t time = 0) {
+static ClickStatus readClickStatus(uint8_t side) { return clickStatuses[side]; }
+
+static void boot(uint32_t time = 0, ClickStatusProvider provider = nullptr) {
   Fake::now = time;
   Fake::delayed = 0;
   WiFi.stations = 0;
   WiFi.disconnects = 0;
   server.arguments.clear();
   std::copy(DEFAULT_CHANNEL_MAP, DEFAULT_CHANNEL_MAP + 4, mapping);
-  begin(mapping);
+  begin(mapping, provider);
+}
+
+static void testClickStatus() {
+  clickStatuses[0] = ClickStatus::Connected;
+  clickStatuses[1] = ClickStatus::PossibleUnlock;
+  boot(0, readClickStatus);
+  server.request("/", HTTP_GET);
+  assert(server.status == 200);
+  assert(server.body.find("id=click-left>Connected") != String::npos);
+  assert(server.body.find("id=click-right>Controller service unavailable; may need unlocking in Zwift") != String::npos);
+  assert(server.body.find("fetch('/click-status'") != String::npos);
+  assert(server.body.find("setTimeout(updateClickStatus,2000)") != String::npos);
+
+  server.request("/click-status", HTTP_GET);
+  assert(server.status == 200);
+  assert(server.headers.at("Cache-Control") == "no-store");
+  assert(server.body == "{\"left\":\"Connected\",\"right\":\"Controller service unavailable; may need unlocking in Zwift\"}");
+  clickStatuses[0] = ClickStatus::Disconnected;
+  clickStatuses[1] = ClickStatus::Connected;
+  server.request("/click-status", HTTP_GET);
+  assert(server.body == "{\"left\":\"Not connected; press a button to wake\",\"right\":\"Connected\"}");
+
+  boot();
+  server.request("/click-status", HTTP_GET);
+  assert(server.body == "{\"left\":\"Not connected; press a button to wake\",\"right\":\"Not connected; press a button to wake\"}");
 }
 
 static void fillForm() {
+  server.arguments[CLICK_ENABLED_KEY] = "1";
   for (int ch = 0; ch < 4; ++ch) {
     server.arguments[key(ch, 0)] = String(OBC_SELECT);
     server.arguments[key(ch, 1)] = String(OBC_STEER_RIGHT);
     server.arguments[key(ch, 2)] = String(OBC_NONE);
   }
+}
+
+static void testClickSetting() {
+  prefs.values.clear();
+  boot(0, readClickStatus);
+  assert(clickEnabled);
+  server.request("/", HTTP_GET);
+  assert(server.body.find("name=click_enabled value=1 checked") != String::npos);
+  fillForm();
+  server.arguments.erase(CLICK_ENABLED_KEY);
+  server.request("/save", HTTP_POST);
+  assert(server.status == 200);
+  assert(!clickEnabled);
+  assert(prefs.values.at(CLICK_ENABLED_KEY) == 0);
+  assert(server.body.find("name=click_enabled value=1 checked") == String::npos);
+  server.request("/click-status", HTTP_GET);
+  assert(server.body == "{\"left\":\"Disabled\",\"right\":\"Disabled\"}");
+
+  boot();
+  assert(!clickEnabled);
+  fillForm();
+  server.request("/saveclose", HTTP_POST);
+  assert(server.status == 200 && clickEnabled);
+  boot();
+  assert(clickEnabled);
+
+  fillForm();
+  server.arguments[CLICK_ENABLED_KEY] = "invalid";
+  unsigned writes = prefs.writes;
+  server.request("/save", HTTP_POST);
+  assert(server.status == 400 && clickEnabled && prefs.writes == writes);
+  server.arguments.erase(CLICK_ENABLED_KEY);
+  prefs.failWriteKey = CLICK_ENABLED_KEY;
+  server.request("/save", HTTP_POST);
+  assert(server.status == 500 && clickEnabled);
+  prefs.failWriteKey.clear();
+  server.request("/save", HTTP_POST);
+  assert(server.status == 200 && !clickEnabled);
+  server.request("/reset", HTTP_POST);
+  assert(server.status == 200 && clickEnabled);
+  boot();
+  assert(clickEnabled);
 }
 
 static void assertDefaults() {
@@ -184,6 +255,8 @@ static void testFailedSaveDoesNotCloseOrApply() {
 }
 
 int main() {
+  testClickStatus();
+  testClickSetting();
   testSaveAndReload();
   testInvalidFormIsRejected();
   testInvalidStoredActionUsesDefault();
